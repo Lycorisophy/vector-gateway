@@ -1,0 +1,52 @@
+# Vector Gateway — HTTP 示例（需先启动 Milvus、Elasticsearch、嵌入服务与本服务）
+
+@baseUrl = http://127.0.0.1:8000
+
+### 健康检查
+GET {{baseUrl}}/health
+Accept: application/json
+
+### 写入索引（标量字段 + ES 侧 title/text 可做 BM25）
+POST {{baseUrl}}/v1/index
+Content-Type: application/json
+
+{
+  "text": "第一段内容。\n\n第二段用于测试向量网关的语义索引。",
+  "title": "演示文档",
+  "doc_id": "doc-demo-001",
+  "category": "news",
+  "metadata": {"source": "demo"},
+  "target": "both"
+}
+
+### 语义检索（Milvus 范围 / 类目过滤示例）
+POST {{baseUrl}}/v1/search
+Content-Type: application/json
+
+{
+  "query": "测试语义",
+  "top_k": 5,
+  "target": "milvus",
+  "milvus_expr": "category == \"news\""
+}
+
+### 仅 Milvus 写入
+POST {{baseUrl}}/v1/index
+Content-Type: application/json
+
+{
+  "text": "哈利波特是小说人物",
+  "title": "哈利波特",
+  "category": "book",
+  "target": "milvus"
+}
+
+### 仅 Milvus 检索
+POST {{baseUrl}}/v1/search
+Content-Type: application/json
+
+{
+  "query": "哈",
+  "top_k": 1,
+  "target": "milvus"
+}

@@ -1,0 +1,31 @@
+---
+description: Vector Gateway 项目目标、双引擎架构与通用约定
+alwaysApply: true
+---
+
+# Vector Gateway
+
+## 定位
+
+- 本项目实现 **Vector Gateway**：对上层只暴露统一的 REST API（`/v1/index`、`/v1/search` 等），**不**让业务代码直接依赖 Milvus 或 Elasticsearch SDK。
+- **Milvus**：主力语义向量检索、海量 ANN。
+- **Elasticsearch**：全文检索、向量字段与业务过滤（混合检索）。
+
+## 扩展向量后端
+
+- 新增存储或检索实现时，继承 `app/db/base.py` 中的 **`VectorDBClient`**，在适配器中封装连接、建表/建索引、写入与检索。
+- 禁止在路由层直接实例化底层客户端并写业务逻辑；路由只编排 `Chunker`、`Embedder` 与 `VectorDBClient` 实现。
+
+## API 与配置
+
+- 对外 API 使用 **`/v1`** 前缀；健康检查可为 `/health`。
+- 配置统一通过 **Pydantic Settings**（`app/config.py`），敏感项来自环境变量，并提供 `.env.example`。
+- 优先 **异步**：对阻塞型 SDK（如部分 pymilvus 调用）使用 **`asyncio.to_thread`** 或线程池，避免阻塞事件循环。
+
+## 协作语言
+
+- 与用户沟通、注释、文档字符串：用户偏好 **简体中文** 时使用中文。
+
+## 修改纪律
+
+- 仅改与任务相关的代码；不做无关重构；不删除与本次任务无关的注释或逻辑。

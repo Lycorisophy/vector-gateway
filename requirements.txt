@@ -1,0 +1,10 @@
+# setuptools>=82 已移除 pkg_resources；pymilvus 仍需要
+setuptools>=69.0.0,<82
+fastapi>=0.115.6,<0.116
+uvicorn[standard]>=0.34.0
+pydantic>=2.10.4,<3
+pydantic-settings>=2.6.1
+pymilvus>=2.4.10,<2.5
+elasticsearch[async]>=8.17.0,<9
+httpx>=0.28.1
+tenacity>=9.0.0

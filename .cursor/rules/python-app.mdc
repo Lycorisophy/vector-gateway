@@ -1,0 +1,22 @@
+---
+description: app 包内 FastAPI 分层与异步约定
+globs: app/**/*.py
+alwaysApply: false
+---
+
+# app 包约定
+
+## 路由组织
+
+- 在 `app/api/routes.py` 中聚合子路由（`APIRouter`），前缀如 `/v1`。
+- 按领域拆分 `app/api/endpoints/*.py`（如 `index.py`、`search.py`），每个文件只注册相关端点。
+
+## 异步与阻塞调用
+
+- 网络 I/O 使用异步客户端（如 `httpx.AsyncClient`、`AsyncElasticsearch`）。
+- CPU 或阻塞型 SDK（嵌入本地模型、部分 pymilvus 操作）放在 **`asyncio.to_thread`** 或等价线程池中执行，不要在 async 函数里直接长时间阻塞。
+
+## 模型与依赖
+
+- 请求/响应体使用 Pydantic 模型，放在 `app/core/models.py`（或按域拆分但保持可发现性）。
+- 可复用的单例（如切分器、嵌入客户端）通过 `app/main.py` 的 lifespan 或显式依赖注入初始化，避免在模块导入时发起重副作用连接（除非已明确延迟连接）。

@@ -1,0 +1,147 @@
+from typing import Any, Optional
+
+from elasticsearch import AsyncElasticsearch
+
+from app.config import Settings, get_settings
+from app.db.base import VectorDBClient
+
+
+class ElasticsearchClient(VectorDBClient):
+    def __init__(self, settings: Optional[Settings] = None) -> None:
+        self._settings = settings or get_settings()
+        self._es: AsyncElasticsearch | None = None
+
+    @property
+    def index(self) -> str:
+        return self._settings.elasticsearch_index
+
+    async def connect(self) -> None:
+        self._es = AsyncElasticsearch(
+            self._settings.elasticsearch_url,
+            request_timeout=self._settings.elasticsearch_request_timeout_s,
+        )
+        if self._es is None:
+            return
+        exists = await self._es.indices.exists(index=self.index)
+        if not exists:
+            dim = self._settings.embedding_dim
+            await self._es.indices.create(
+                index=self.index,
+                mappings={
+                    "properties": {
+                        "text": {"type": "text"},
+                        "title": {
+                            "type": "text",
+                            "fields": {
+                                "raw": {"type": "keyword", "ignore_above": 256},
+                            },
+                        },
+                        "doc_id": {"type": "keyword"},
+                        "category": {"type": "keyword"},
+                        "created_at": {"type": "long"},
+                        "embedding": {
+                            "type": "dense_vector",
+                            "dims": dim,
+                            "index": True,
+                            "similarity": "cosine",
+                        },
+                        "metadata": {"type": "object", "enabled": True},
+                    }
+                },
+            )
+
+    async def close(self) -> None:
+        if self._es is not None:
+            await self._es.close()
+            self._es = None
+
+    def _client(self) -> AsyncElasticsearch:
+        if self._es is None:
+            raise RuntimeError("Elasticsearch 未连接，请先调用 connect()")
+        return self._es
+
+    async def insert(
+        self,
+        ids: list[str],
+        texts: list[str],
+        embeddings: list[list[float]],
+        metadata: Optional[list[dict[str, Any]]] = None,
+    ) -> bool:
+        es = self._client()
+        for i, chunk_id in enumerate(ids):
+            row = (metadata or [{}])[i] if metadata and i < len(metadata) else {}
+            if not isinstance(row, dict):
+                row = {}
+            title = str(row.get("title", "") or "")
+            doc_id = str(row.get("doc_id", "") or "")
+            category = str(row.get("category", "") or "")
+            ca = row.get("created_at")
+            created_at = int(ca) if ca is not None else 0
+            extra = {k: v for k, v in row.items() if k not in ("title", "doc_id", "category", "created_at")}
+            await es.index(
+                index=self.index,
+                id=chunk_id,
+                document={
+                    "text": texts[i],
+                    "title": title,
+                    "doc_id": doc_id,
+                    "category": category,
+                    "created_at": created_at,
+                    "embedding": embeddings[i],
+                    "metadata": extra or {},
+                },
+                refresh="wait_for",
+            )
+        return True
+
+    async def search(
+        self,
+        query_embedding: list[float],
+        top_k: int = 10,
+        filters: Optional[dict[str, Any]] = None,
+    ) -> list[dict[str, Any]]:
+        es = self._client()
+        num_candidates = min(400, max(top_k * 20, top_k))
+        knn: dict[str, Any] = {
+            "field": "embedding",
+            "query_vector": query_embedding,
+            "k": top_k,
+            "num_candidates": num_candidates,
+        }
+        if filters is not None:
+            knn["filter"] = filters
+
+        res = await es.search(
+            index=self.index,
+            knn=knn,
+            size=top_k,
+            source=True,
+        )
+        hits: list[dict[str, Any]] = []
+        for hit in res["hits"]["hits"]:
+            src = hit.get("_source") or {}
+            ca = src.get("created_at")
+            hits.append(
+                {
+                    "id": hit["_id"],
+                    "text": src.get("text", ""),
+                    "score": float(hit.get("_score") or 0.0),
+                    "title": src.get("title"),
+                    "doc_id": src.get("doc_id"),
+                    "category": src.get("category"),
+                    "created_at": int(ca) if ca is not None else None,
+                    "metadata": src.get("metadata"),
+                }
+            )
+        return hits
+
+    async def delete(self, ids: list[str]) -> bool:
+        if not ids:
+            return True
+        es = self._client()
+        await es.delete_by_query(
+            index=self.index,
+            query={"ids": {"values": ids}},
+            refresh=True,
+        )
+        return True
