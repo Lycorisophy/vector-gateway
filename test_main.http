@@ -6,6 +6,13 @@
 GET {{baseUrl}}/health
 Accept: application/json
 
+### 就绪探测（Milvus + ES + 嵌入）
+GET {{baseUrl}}/health/ready
+Accept: application/json
+
+### Prometheus 指标
+GET {{baseUrl}}/metrics
+
 ### 写入索引（标量字段 + ES 侧 title/text 可做 BM25）
 POST {{baseUrl}}/v1/index
 Content-Type: application/json
@@ -49,4 +56,74 @@ Content-Type: application/json
   "query": "哈",
   "top_k": 1,
   "target": "milvus"
+}
+
+### 结构化过滤（服务端拼 milvus_expr，可与 milvus_expr 组合）
+POST {{baseUrl}}/v1/search
+Content-Type: application/json
+
+{
+  "query": "测试",
+  "top_k": 5,
+  "target": "milvus",
+  "category_in": ["news", "book"],
+  "created_at_gte": 0
+}
+
+### 混合检索（BM25 + knn，可选 use_rrf / rrf_rank_constant）
+POST {{baseUrl}}/v1/search/hybrid
+Content-Type: application/json
+
+{
+  "query": "语义 测试",
+  "top_k": 5,
+  "use_rrf": true,
+  "rrf_rank_constant": 60
+}
+
+### 批量索引（target 在请求根上，作用于全部文档）
+POST {{baseUrl}}/v1/index/batch
+Content-Type: application/json
+
+{
+  "target": "both",
+  "documents": [
+    {"text": "批量文档 A 的第一段。", "title": "A", "doc_id": "batch-a"},
+    {"text": "批量文档 B。", "title": "B", "doc_id": "batch-b"}
+  ]
+}
+
+### 异步索引
+POST {{baseUrl}}/v1/index/async
+Content-Type: application/json
+
+{
+  "text": "异步写入测试。",
+  "title": "async",
+  "doc_id": "async-demo-001",
+  "target": "both"
+}
+
+### 查询任务状态（将 job_id 换成上一步返回）
+@jobId = REPLACE_ME
+GET {{baseUrl}}/v1/jobs/{{jobId}}
+Accept: application/json
+
+### RAG 试点查询（内部检索 + context）
+POST {{baseUrl}}/v1/query
+Content-Type: application/json
+
+{
+  "query": "网关做什么",
+  "top_k": 3,
+  "target": "milvus"
+}
+
+### 按 doc_id 删除（Milvus + ES）
+POST {{baseUrl}}/v1/delete
+Content-Type: application/json
+
+{
+  "doc_id": "doc-demo-001",
+  "target": "both"
 }

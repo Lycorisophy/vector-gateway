@@ -1,16 +1,18 @@
 import time
 import uuid
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Request
 
 from app.core.models import DocumentRequest, IndexResponse
 from app.deps import chunker, embedder, es_client, milvus_client
+from app.utils.logger import get_logger
 
+logger = get_logger(__name__)
 router = APIRouter()
 
 
-@router.post("/index", response_model=IndexResponse)
-async def index_document(req: DocumentRequest) -> IndexResponse:
+async def run_index(req: DocumentRequest) -> IndexResponse:
+    """执行单文档索引（供 /v1/index、批量与异步任务复用）。"""
     chunks = chunker.split(req.text)
     if not chunks:
         raise HTTPException(status_code=400, detail="Text cannot be empty")
@@ -43,3 +45,11 @@ async def index_document(req: DocumentRequest) -> IndexResponse:
         ids=ids,
         doc_id=doc_id,
     )
+
+
+@router.post("/index", response_model=IndexResponse)
+async def index_document(request: Request, req: DocumentRequest) -> IndexResponse:
+    res = await run_index(req)
+    rid = getattr(request.state, "request_id", "-")
+    logger.info("index ok doc_id=%s chunks=%s rid=%s", res.doc_id, res.chunks_created, rid)
+    return res

@@ -60,6 +60,9 @@ class ElasticsearchClient(VectorDBClient):
             raise RuntimeError("Elasticsearch 未连接，请先调用 connect()")
         return self._es
 
+    async def ping(self) -> bool:
+        return bool(await self._client().ping())
+
     async def insert(
         self,
         ids: list[str],
@@ -145,3 +148,94 @@ class ElasticsearchClient(VectorDBClient):
             refresh=True,
         )
         return True
+
+    async def delete_by_doc_id(self, doc_id: str) -> bool:
+        if not doc_id:
+            return True
+        es = self._client()
+        await es.delete_by_query(
+            index=self.index,
+            query={"term": {"doc_id": doc_id}},
+            refresh=True,
+        )
+        return True
+
+    async def bulk_index(
+        self,
+        ids: list[str],
+        texts: list[str],
+        embeddings: list[list[float]],
+        metadata: Optional[list[dict[str, Any]]] = None,
+    ) -> bool:
+        from elasticsearch.helpers import async_bulk
+
+        es = self._client()
+        actions: list[dict[str, Any]] = []
+        for i, chunk_id in enumerate(ids):
+            row = (metadata or [{}])[i] if metadata and i < len(metadata) else {}
+            if not isinstance(row, dict):
+                row = {}
+            title = str(row.get("title", "") or "")
+            doc_id = str(row.get("doc_id", "") or "")
+            category = str(row.get("category", "") or "")
+            ca = row.get("created_at")
+            created_at = int(ca) if ca is not None else 0
+            extra = {
+                k: v
+                for k, v in row.items()
+                if k not in ("title", "doc_id", "category", "created_at")
+            }
+            actions.append(
+                {
+                    "_op_type": "index",
+                    "_index": self.index,
+                    "_id": chunk_id,
+                    "_source": {
+                        "text": texts[i],
+                        "title": title,
+                        "doc_id": doc_id,
+                        "category": category,
+                        "created_at": created_at,
+                        "embedding": embeddings[i],
+                        "metadata": extra or {},
+                    },
+                }
+            )
+        success, failed = await async_bulk(es, actions, refresh="wait_for")
+        if isinstance(failed, list) and failed:
+            raise RuntimeError(f"Elasticsearch bulk 失败 {len(failed)} 条: {failed[:2]}")
+        _ = success
+        return True
+
+    async def search_text_bm25(
+        self,
+        query_text: str,
+        top_k: int,
+        fields: Optional[list[str]] = None,
+    ) -> list[dict[str, Any]]:
+        """仅关键词检索（BM25），用于与 knn 结果做 RRF 融合。"""
+        es = self._client()
+        flds = fields or ["title^2", "text"]
+        res = await es.search(
+            index=self.index,
+            query={"multi_match": {"query": query_text, "fields": flds, "type": "best_fields"}},
+            size=top_k,
+            source=True,
+        )
+        hits: list[dict[str, Any]] = []
+        for hit in res["hits"]["hits"]:
+            src = hit.get("_source") or {}
+            ca = src.get("created_at")
+            hits.append(
+                {
+                    "id": hit["_id"],
+                    "text": src.get("text", ""),
+                    "score": float(hit.get("_score") or 0.0),
+                    "title": src.get("title"),
+                    "doc_id": src.get("doc_id"),
+                    "category": src.get("category"),
+                    "created_at": int(ca) if ca is not None else None,
+                    "metadata": src.get("metadata"),
+                }
+            )
+        return hits

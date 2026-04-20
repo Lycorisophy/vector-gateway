@@ -241,3 +241,21 @@ class MilvusClient(VectorDBClient):
     async def delete(self, ids: list[str]) -> bool:
         await asyncio.to_thread(self._delete_sync, ids)
         return True
+
+    def _delete_by_doc_id_sync(self, doc_id: str) -> None:
+        if not doc_id:
+            return
+        col = self._require_collection()
+        esc = doc_id.replace("\\", "\\\\").replace("'", "\\'")
+        col.delete(expr=f"doc_id == '{esc}'")
+
+    async def delete_by_doc_id(self, doc_id: str) -> bool:
+        await asyncio.to_thread(self._delete_by_doc_id_sync, doc_id)
+        return True
+
+    def _ping_sync(self) -> None:
+        _ = utility.list_collections(5.0)
+
+    async def ping(self) -> bool:
+        await asyncio.to_thread(self._ping_sync)
+        return True

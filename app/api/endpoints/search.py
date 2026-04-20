@@ -3,7 +3,9 @@ from typing import Any, Literal
 
 from fastapi import APIRouter, HTTPException
 
-from app.core.models import SearchHit, SearchRequest, SearchResponse
+from app.core.milvus_expr import build_structured_expr, combine_milvus_expr
+from app.core.models import HybridSearchRequest, SearchHit, SearchRequest, SearchResponse
+from app.core.rrf import rrf_merge_by_id
 from app.deps import embedder, es_client, milvus_client
 
 router = APIRouter()
@@ -64,16 +66,26 @@ def _rrf_merge(
     return out
 
 
-@router.post("/search", response_model=SearchResponse)
-async def search_documents(req: SearchRequest) -> SearchResponse:
+def _milvus_filters_from_request(req: SearchRequest) -> dict[str, Any] | None:
+    structured = build_structured_expr(
+        req.category_exact,
+        req.category_in,
+        req.created_at_gte,
+        req.created_at_lte,
+    )
+    expr_final = combine_milvus_expr(structured, req.milvus_expr)
+    if expr_final:
+        return {"expr": expr_final}
+    return None
+
+
+async def execute_vector_search(req: SearchRequest) -> SearchResponse:
+    """供 /v1/search 与 /v1/query 复用。"""
     if not req.query.strip():
         raise HTTPException(status_code=400, detail="Query cannot be empty")
 
     q_emb = (await embedder.encode([req.query.strip()]))[0]
-
-    milvus_filters: dict[str, Any] | None = None
-    if req.milvus_expr:
-        milvus_filters = {"expr": req.milvus_expr.strip()}
+    milvus_filters = _milvus_filters_from_request(req)
 
     if req.target == "milvus":
         raw = await milvus_client.search(q_emb, req.top_k, milvus_filters)
@@ -89,3 +101,33 @@ async def search_documents(req: SearchRequest) -> SearchResponse:
     )
     merged = _rrf_merge(m_raw, e_raw, req.top_k)
     return SearchResponse(hits=merged)
+
+
+@router.post("/search", response_model=SearchResponse)
+async def search_documents(req: SearchRequest) -> SearchResponse:
+    return await execute_vector_search(req)
+
+
+@router.post("/search/hybrid", response_model=SearchResponse)
+async def search_hybrid(req: HybridSearchRequest) -> SearchResponse:
+    """Elasticsearch：dense_vector knn 与 BM25 multi_match 的 RRF 融合。"""
+    if not req.query.strip():
+        raise HTTPException(status_code=400, detail="Query cannot be empty")
+    q = req.query.strip()
+    q_emb = (await embedder.encode([q]))[0]
+
+    knn_hits, bm25_hits = await asyncio.gather(
+        es_client.search(q_emb, req.top_k, req.knn_filters),
+        es_client.search_text_bm25(q, req.top_k, req.text_fields),
+    )
+
+    if not req.use_rrf:
+        return SearchResponse(hits=[_raw_to_hit(h, "es") for h in knn_hits])
+
+    merged = rrf_merge_by_id(
+        knn_hits,
+        bm25_hits,
+        req.top_k,
+        rank_constant=req.rrf_rank_constant,
+    )
+    return SearchResponse(hits=[_raw_to_hit(h, "es") for h in merged])
