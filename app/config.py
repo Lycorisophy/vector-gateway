@@ -32,6 +32,16 @@ class Settings(BaseSettings):
     elasticsearch_url: str = "http://127.0.0.1:9200"
     elasticsearch_index: str = "vector_gateway_chunks2"
     elasticsearch_request_timeout_s: float = 60.0
+    # knn num_candidates：min(上限, max(top_k * 倍数, top_k))
+    elasticsearch_knn_num_candidates_max: int = 400
+    elasticsearch_knn_num_candidates_multiplier: int = 20
+    # 多租户：非空时按请求头替换 {tenant}；索引须已存在或由运维预建
+    elasticsearch_index_template: str = ""
+    milvus_collection_template: str = ""
+    tenant_id_header: str = "X-Tenant-ID"
+    # 逗号分隔的合法 API Key；为空则不校验
+    api_keys: str = ""
+    api_key_header: str = "X-API-Key"
 
     embedding_base_url: str = "http://127.0.0.1:11434/v1"
     embedding_model: str = "qwen3-embedding:8b"

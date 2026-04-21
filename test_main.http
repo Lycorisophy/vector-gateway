@@ -1,9 +1,15 @@
 # Vector Gateway — HTTP 示例（需先启动 Milvus、Elasticsearch、嵌入服务与本服务）
 
 @baseUrl = http://127.0.0.1:8000
+# 若 .env 中配置了 API_KEYS，取消下行注释并填入合法 key
+# @apiKey = your-secret-key
 
 ### 健康检查
 GET {{baseUrl}}/health
+Accept: application/json
+
+### 健康检查（附带依赖摘要，HTTP 始终 200）
+GET {{baseUrl}}/health?details=1
 Accept: application/json
 
 ### 就绪探测（Milvus + ES + 嵌入）
@@ -70,15 +76,35 @@ Content-Type: application/json
   "created_at_gte": 0
 }
 
-### 混合检索（BM25 + knn，可选 use_rrf / rrf_rank_constant）
+### 混合检索：mode=rrf（双路 + 客户端 RRF，等同 use_rrf=true）
 POST {{baseUrl}}/v1/search/hybrid
 Content-Type: application/json
 
 {
   "query": "语义 测试",
   "top_k": 5,
-  "use_rrf": true,
+  "mode": "rrf",
   "rrf_rank_constant": 60
+}
+
+### 混合检索：mode=bm25（仅全文 title/text）
+POST {{baseUrl}}/v1/search/hybrid
+Content-Type: application/json
+
+{
+  "query": "语义 测试",
+  "top_k": 5,
+  "mode": "bm25"
+}
+
+### 混合检索：mode=combined（单次 ES 请求 knn + multi_match，需 ES 8.x）
+POST {{baseUrl}}/v1/search/hybrid
+Content-Type: application/json
+
+{
+  "query": "语义 测试",
+  "top_k": 5,
+  "mode": "combined"
 }
 
 ### 批量索引（target 在请求根上，作用于全部文档）
@@ -109,14 +135,15 @@ Content-Type: application/json
 GET {{baseUrl}}/v1/jobs/{{jobId}}
 Accept: application/json
 
-### RAG 试点查询（内部检索 + context）
+### RAG 试点查询（内部检索 + context + snippets；rerank 为占位）
 POST {{baseUrl}}/v1/query
 Content-Type: application/json
 
 {
   "query": "网关做什么",
   "top_k": 3,
-  "target": "milvus"
+  "target": "milvus",
+  "rerank": false
 }
 
 ### 按 doc_id 删除（Milvus + ES）

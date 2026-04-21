@@ -39,6 +39,7 @@ vector-gateway/
 ├── requirements.txt
 ├── Dockerfile
 ├── docker-compose.yml # 本地 Milvus / ES / Ollama（可选）
+├── deploy/kubernetes/   # K8s 示例（Deployment / Service / HPA / ServiceMonitor）
 ├── .env.example
 └── 企业级向量检索平台技术方案v1.0.md
 ```
@@ -56,7 +57,7 @@ vector-gateway/
 copy .env.example .env
 ```
 
-主要变量：`MILVUS_HOST`、`ELASTICSEARCH_URL`、`EMBEDDING_BASE_URL`、`EMBEDDING_MODEL`、`EMBEDDING_DIM`、`EMBEDDING_API_STYLE`（`openai` 或 `ollama`）等。
+主要变量：`MILVUS_HOST`、`ELASTICSEARCH_URL`、`EMBEDDING_BASE_URL`、`EMBEDDING_MODEL`、`EMBEDDING_DIM`、`EMBEDDING_API_STYLE`（`openai` 或 `ollama`）等。可选 **`API_KEYS`**（逗号分隔，非空则 `/v1/*` 需 `X-API-Key` 或 `Authorization: Bearer`）、**`ELASTICSEARCH_INDEX_TEMPLATE`** / **`MILVUS_COLLECTION_TEMPLATE`**（含 `{tenant}` 时配合请求头 **`TENANT_ID_HEADER`** 解析多租户索引与集合；租户侧索引/集合须已存在）。
 
 ## 本地运行
 
@@ -73,17 +74,17 @@ uvicorn app.main:app --reload --host 0.0.0.0 --port 8000
 
 | 方法 | 路径 | 说明 |
 |------|------|------|
-| GET | `/health` | 进程存活检查 |
+| GET | `/health` | 进程存活检查；**`?details=1`** 时附带与 `/health/ready` 相同的依赖检查结果摘要（仍返回 200，便于统一探针脚本） |
 | GET | `/health/ready` | 依赖就绪：Milvus、Elasticsearch、嵌入服务；任一项失败返回 **503**（适合 K8s readiness） |
-| GET | `/metrics` | Prometheus 指标（`vg_http_requests_total`、`vg_http_request_duration_seconds` 等） |
+| GET | `/metrics` | Prometheus 指标（HTTP 延迟/计数、**`vg_backend_errors_total`** 按 `milvus`/`elasticsearch`/`embedding`） |
 | POST | `/v1/index` | 文档写入（切分、向量化、写入 Milvus/ES）；可带 `title`、`doc_id`、`category`、`created_at` |
 | POST | `/v1/index/batch` | 批量文档索引（一次嵌入批处理 + Milvus 批量插入 + ES bulk） |
 | POST | `/v1/index/async` | 异步索引，返回 `job_id` |
 | GET | `/v1/jobs/{job_id}` | 查询异步任务状态 |
 | POST | `/v1/delete` | 按 `doc_id` 或 `chunk_ids` 删除 Milvus/ES（`target`：`milvus` / `es` / `both`） |
 | POST | `/v1/search` | 语义检索；可选 `category_exact`、`category_in`、`created_at_gte`/`lte` 与 `milvus_expr` 组合；`filters` 为 ES `knn` 的 `filter` DSL |
-| POST | `/v1/search/hybrid` | ES BM25（`multi_match`）+ `knn`，可选 RRF 融合 |
-| POST | `/v1/query` | RAG 试点：内部向量检索并拼接 `context` 文本块 |
+| POST | `/v1/search/hybrid` | ES 侧检索：`mode` 为 **`vector`**（仅 knn）、**`bm25`**（仅全文）、**`rrf`**（双路 + 客户端 RRF）、**`combined`**（单次请求 `knn`+`query`，依赖 ES 8.x；语义与版本相关，生产请压测）；未传 `mode` 时沿用 **`use_rrf`**（`true`→rrf，`false`→vector） |
+| POST | `/v1/query` | RAG：返回 **`context`**、完整 **`hits`**、截断 **`snippets`**；**`rerank`** 为预留开关（当前恒为未应用并带说明） |
 
 请求可携带 **`X-Request-ID`**；未携带时网关生成并在响应头 `X-Request-ID` 回传，访问日志中会打印 `rid=`。
 
@@ -99,11 +100,16 @@ uvicorn app.main:app --reload --host 0.0.0.0 --port 8000
 
 ### Elasticsearch（knn）
 
-- **`num_candidates`**：在 `app/db/es_client.py` 的向量检索中按 `min(400, max(top_k * 20, top_k))` 计算，即在 `top_k` 与上限 400 之间折中。需要更激进召回时可改为配置项或调大公式中的倍数并观察 P99 延迟。
+- **`num_candidates`**：`min(ELASTICSEARCH_KNN_NUM_CANDIDATES_MAX, max(top_k * ELASTICSEARCH_KNN_NUM_CANDIDATES_MULTIPLIER, top_k))`，默认上限 **400**、倍数 **20**（见 `app/config.py` 与 `.env.example`）。调大倍数通常提高召回与延迟。
+- **`dense_vector` 磁盘索引**：当前 mapping 中 `embedding.index: true` 使用 ES 默认索引策略；超大规模时可查阅 Elasticsearch 文档启用 **磁盘向量索引**（`index_options` 等）以降低内存占用，变更 mapping 通常需**新建索引并重灌数据**。
 
 ### 联调建议
 
-- 数据量上来后：先调 **`nprobe`**，再考虑重建 **`nlist`**；ES 侧同步观察 **`num_candidates`** 与 `top_k` 的权衡。
+- 数据量上来后：先调 **`nprobe`**，再考虑重建 **`nlist`**；ES 侧同步观察 **`num_candidates`** 与 `top_k` 的权衡；混合检索 **`combined`** 与 **`rrf`** 请在目标 ES 版本上对比效果。
+
+## Kubernetes 示例
+
+目录 [deploy/kubernetes](deploy/kubernetes) 提供最小可改的 **`Deployment`**、**`Service`**、**`HorizontalPodAutoscaler`**（CPU）及 **Prometheus Operator `ServiceMonitor`** 示例：readiness 使用 **`/health/ready`**，liveness 使用 **`/health`**。部署前请将镜像名、Secret 中的环境变量与集群内 Prometheus 安装方式对齐。
 
 ## Docker 构建与运行
 

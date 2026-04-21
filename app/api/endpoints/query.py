@@ -1,9 +1,11 @@
 from fastapi import APIRouter
 
-from app.core.models import QueryRequest, QueryResponse, SearchRequest
 from app.api.endpoints.search import execute_vector_search
+from app.core.models import QueryRequest, QueryResponse, QuerySnippet, SearchRequest
 
 router = APIRouter()
+
+_SNIPPET_MAX = 512
 
 
 @router.post("/query", response_model=QueryResponse)
@@ -21,6 +23,21 @@ async def rag_query(req: QueryRequest) -> QueryResponse:
         created_at_lte=req.created_at_lte,
     )
     sres = await execute_vector_search(sreq)
+    snippets: list[QuerySnippet] = []
+    for h in sres.hits:
+        t = h.text or ""
+        if len(t) > _SNIPPET_MAX:
+            t = t[: _SNIPPET_MAX - 1] + "…"
+        snippets.append(
+            QuerySnippet(
+                id=h.id,
+                score=h.score,
+                text=t,
+                doc_id=h.doc_id,
+                title=h.title,
+                metadata=h.metadata,
+            )
+        )
     parts: list[str] = []
     total = 0
     for i, h in enumerate(sres.hits, start=1):
@@ -30,4 +47,14 @@ async def rag_query(req: QueryRequest) -> QueryResponse:
         parts.append(block)
         total += len(block)
     ctx = "\n".join(parts).strip()
-    return QueryResponse(context=ctx, hits=sres.hits)
+    rerank_msg = ""
+    if req.rerank:
+        rerank_msg = "cross-encoder 重排尚未接入，已忽略 rerank=true"
+    return QueryResponse(
+        context=ctx,
+        hits=sres.hits,
+        snippets=snippets,
+        rerank_requested=req.rerank,
+        rerank_applied=False,
+        rerank_message=rerank_msg,
+    )

@@ -1,0 +1,17 @@
+# 供 Prometheus 通过 Endpoints 抓取 /metrics（与业务 Service 分离可避免将 metrics 暴露给业务入口）
+apiVersion: v1
+kind: Service
+metadata:
+  name: vector-gateway-metrics
+  labels:
+    app: vector-gateway
+    vector-gateway-metrics: "true"
+    prometheus.io/scrape: "true"
+spec:
+  type: ClusterIP
+  selector:
+    app: vector-gateway
+  ports:
+    - name: metrics
+      port: 8000
+      targetPort: http

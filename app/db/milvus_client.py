@@ -1,4 +1,5 @@
 import asyncio
+import threading
 from typing import Any, Optional
 
 from pymilvus import (
@@ -12,9 +13,14 @@ from pymilvus import (
 
 from app.config import Settings, get_settings
 from app.db.base import VectorDBClient
+from app.observability.metrics import record_backend_error
+from app.tenant_context import get_effective_milvus_collection
 from app.utils.logger import get_logger
 
 logger = get_logger(__name__)
+
+_milvus_lock = threading.Lock()
+_milvus_col_cache: dict[str, Collection] = {}
 
 
 def _sync_connect(settings: Settings) -> None:
@@ -70,8 +76,19 @@ def _ensure_embedding_index(col: Collection, settings: Settings, name: str) -> N
     )
 
 
-def _ensure_collection_sync(settings: Settings) -> Collection:
-    name = settings.milvus_collection
+def _get_collection_cached(settings: Settings, name: str) -> Collection:
+    with _milvus_lock:
+        if name not in _milvus_col_cache:
+            _milvus_col_cache[name] = _ensure_collection_sync(settings, name)
+        return _milvus_col_cache[name]
+
+
+def _clear_milvus_collection_cache() -> None:
+    with _milvus_lock:
+        _milvus_col_cache.clear()
+
+
+def _ensure_collection_sync(settings: Settings, name: str) -> Collection:
     dim = settings.embedding_dim
     metric = settings.milvus_metric_type
     nlist = settings.milvus_nlist
@@ -120,29 +137,33 @@ def _meta_row(meta: Optional[list[dict[str, Any]]], i: int) -> dict[str, Any]:
 class MilvusClient(VectorDBClient):
     def __init__(self, settings: Optional[Settings] = None) -> None:
         self._settings = settings or get_settings()
-        self._collection: Collection | None = None
+        self._connected = False
 
     async def connect(self) -> None:
+        self._connected = False
         await asyncio.to_thread(_sync_connect, self._settings)
-        self._collection = await asyncio.to_thread(_ensure_collection_sync, self._settings)
+        default_name = get_effective_milvus_collection(self._settings)
+        await asyncio.to_thread(_get_collection_cached, self._settings, default_name)
+        self._connected = True
 
     async def disconnect(self) -> None:
         await asyncio.to_thread(_sync_disconnect)
-        self._collection = None
+        await asyncio.to_thread(_clear_milvus_collection_cache)
+        self._connected = False
 
-    def _require_collection(self) -> Collection:
-        if self._collection is None:
+    def _connected_or_raise(self) -> None:
+        if not self._connected:
             raise RuntimeError("Milvus 未连接，请先调用 connect()")
-        return self._collection
 
     def _insert_sync(
         self,
+        collection_name: str,
         ids: list[str],
         texts: list[str],
         embeddings: list[list[float]],
         metadata: Optional[list[dict[str, Any]]],
     ) -> None:
-        col = self._require_collection()
+        col = _get_collection_cached(self._settings, collection_name)
         titles: list[str] = []
         doc_ids: list[str] = []
         created_ats: list[int] = []
@@ -165,11 +186,12 @@ class MilvusClient(VectorDBClient):
 
     def _search_sync(
         self,
+        collection_name: str,
         query_embedding: list[float],
         top_k: int,
         filters: Optional[dict[str, Any]],
     ) -> list[dict[str, Any]]:
-        col = self._require_collection()
+        col = _get_collection_cached(self._settings, collection_name)
         expr = None
         if filters and isinstance(filters, dict):
             expr = filters.get("expr") or filters.get("milvus_expr")
@@ -210,10 +232,10 @@ class MilvusClient(VectorDBClient):
             )
         return hits
 
-    def _delete_sync(self, ids: list[str]) -> None:
+    def _delete_sync(self, collection_name: str, ids: list[str]) -> None:
         if not ids:
             return
-        col = self._require_collection()
+        col = _get_collection_cached(self._settings, collection_name)
         escaped = [i.replace("\\", "\\\\").replace("'", "\\'") for i in ids]
         expr = "id in [" + ", ".join(f"'{e}'" for e in escaped) + "]"
         col.delete(expr)
@@ -225,7 +247,15 @@ class MilvusClient(VectorDBClient):
         embeddings: list[list[float]],
         metadata: Optional[list[dict[str, Any]]] = None,
     ) -> bool:
-        await asyncio.to_thread(self._insert_sync, ids, texts, embeddings, metadata)
+        self._connected_or_raise()
+        name = get_effective_milvus_collection(self._settings)
+        try:
+            await asyncio.to_thread(
+                self._insert_sync, name, ids, texts, embeddings, metadata
+            )
+        except Exception:
+            record_backend_error("milvus")
+            raise
         return True
 
     async def search(
@@ -234,28 +264,51 @@ class MilvusClient(VectorDBClient):
         top_k: int = 10,
         filters: Optional[dict[str, Any]] = None,
     ) -> list[dict[str, Any]]:
-        return await asyncio.to_thread(
-            self._search_sync, query_embedding, top_k, filters
-        )
+        self._connected_or_raise()
+        name = get_effective_milvus_collection(self._settings)
+        try:
+            return await asyncio.to_thread(
+                self._search_sync, name, query_embedding, top_k, filters
+            )
+        except Exception:
+            record_backend_error("milvus")
+            raise
 
     async def delete(self, ids: list[str]) -> bool:
-        await asyncio.to_thread(self._delete_sync, ids)
+        self._connected_or_raise()
+        name = get_effective_milvus_collection(self._settings)
+        try:
+            await asyncio.to_thread(self._delete_sync, name, ids)
+        except Exception:
+            record_backend_error("milvus")
+            raise
         return True
 
-    def _delete_by_doc_id_sync(self, doc_id: str) -> None:
+    def _delete_by_doc_id_sync(self, collection_name: str, doc_id: str) -> None:
         if not doc_id:
             return
-        col = self._require_collection()
+        col = _get_collection_cached(self._settings, collection_name)
         esc = doc_id.replace("\\", "\\\\").replace("'", "\\'")
         col.delete(expr=f"doc_id == '{esc}'")
 
     async def delete_by_doc_id(self, doc_id: str) -> bool:
-        await asyncio.to_thread(self._delete_by_doc_id_sync, doc_id)
+        self._connected_or_raise()
+        name = get_effective_milvus_collection(self._settings)
+        try:
+            await asyncio.to_thread(self._delete_by_doc_id_sync, name, doc_id)
+        except Exception:
+            record_backend_error("milvus")
+            raise
         return True
 
     def _ping_sync(self) -> None:
         _ = utility.list_collections(5.0)
 
     async def ping(self) -> bool:
-        await asyncio.to_thread(self._ping_sync)
+        self._connected_or_raise()
+        try:
+            await asyncio.to_thread(self._ping_sync)
+        except Exception:
+            record_backend_error("milvus")
+            raise
         return True

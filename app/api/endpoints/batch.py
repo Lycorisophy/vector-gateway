@@ -1,16 +1,18 @@
 import time
 import uuid
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Request
 
 from app.core.models import BatchIndexRequest, BatchIndexResponse
 from app.deps import chunker, embedder, es_client, milvus_client
+from app.utils.logger import get_logger
 
+logger = get_logger(__name__)
 router = APIRouter()
 
 
 @router.post("/index/batch", response_model=BatchIndexResponse)
-async def index_batch(req: BatchIndexRequest) -> BatchIndexResponse:
+async def index_batch(request: Request, req: BatchIndexRequest) -> BatchIndexResponse:
     all_chunks: list[str] = []
     meta_per_chunk: list[dict] = []
     doc_ids_out: list[str] = []
@@ -45,6 +47,14 @@ async def index_batch(req: BatchIndexRequest) -> BatchIndexResponse:
     if req.target in ("es", "both"):
         await es_client.bulk_index(ids, all_chunks, embeddings, meta_per_chunk)
 
+    rid = getattr(request.state, "request_id", "-")
+    logger.info(
+        "batch_index ok docs=%s chunks=%s doc_ids=%s rid=%s",
+        len(req.documents),
+        len(all_chunks),
+        doc_ids_out,
+        rid,
+    )
     return BatchIndexResponse(
         status="success",
         documents_indexed=len(req.documents),

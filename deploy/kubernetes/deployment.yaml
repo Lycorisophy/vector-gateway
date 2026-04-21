@@ -1,0 +1,48 @@
+# 示例：请替换 image、资源与 Secret 名；环境变量需指向集群内可达的 Milvus / ES / 嵌入服务
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: vector-gateway
+  labels:
+    app: vector-gateway
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: vector-gateway
+  template:
+    metadata:
+      labels:
+        app: vector-gateway
+    spec:
+      containers:
+        - name: vector-gateway
+          image: vector-gateway:latest
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 8000
+          envFrom:
+            - secretRef:
+                name: vector-gateway-env
+          readinessProbe:
+            httpGet:
+              path: /health/ready
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            timeoutSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: http
+            initialDelaySeconds: 15
+            periodSeconds: 20
+            timeoutSeconds: 3
+          resources:
+            requests:
+              cpu: "100m"
+              memory: "256Mi"
+            limits:
+              cpu: "2"
+              memory: "2Gi"

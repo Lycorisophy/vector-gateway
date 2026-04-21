@@ -91,8 +91,11 @@ class DeleteResponse(BaseModel):
     doc_id: Optional[str] = None
 
 
+HybridSearchMode = Literal["vector", "bm25", "rrf", "combined"]
+
+
 class HybridSearchRequest(BaseModel):
-    """仅 Elasticsearch：BM25 与 dense_vector knn 结果 RRF 融合。"""
+    """仅 Elasticsearch：knn / BM25 / 客户端 RRF / 单次 knn+query 组合。"""
 
     query: str = Field(..., description="同一字符串用于嵌入与全文检索")
     top_k: int = Field(10, ge=1, le=200)
@@ -100,7 +103,18 @@ class HybridSearchRequest(BaseModel):
         None,
         description="multi_match 字段，默认 [\"title^2\", \"text\"]",
     )
-    use_rrf: bool = True
+    mode: Optional[HybridSearchMode] = Field(
+        None,
+        description=(
+            "vector=仅 dense_vector knn；bm25=仅 multi_match 全文；"
+            "rrf=knn 与 BM25 并行后客户端 RRF；combined=单次 search 同时传 knn+query（ES 8.x）。"
+            "未指定时：use_rrf=true 等价于 rrf，否则为 vector（兼容旧字段）。"
+        ),
+    )
+    use_rrf: bool = Field(
+        True,
+        description="在 mode 为空时决定 rrf 或 vector；若已指定 mode 则忽略此字段",
+    )
     rrf_rank_constant: int = Field(60, ge=1, le=200)
     knn_filters: Optional[dict[str, Any]] = Field(
         None,
@@ -143,6 +157,10 @@ class QueryRequest(BaseModel):
     top_k: int = Field(5, ge=1, le=50)
     target: Literal["milvus", "es", "both"] = "both"
     max_chars: int = Field(8000, ge=500, le=100000)
+    rerank: bool = Field(
+        False,
+        description="预留 cross-encoder 重排；当前为 false 时无操作，为 true 时返回 rerank_applied=false",
+    )
     milvus_expr: Optional[str] = None
     filters: Optional[dict[str, Any]] = None
     category_exact: Optional[str] = None
@@ -151,6 +169,22 @@ class QueryRequest(BaseModel):
     created_at_lte: Optional[int] = None
 
 
+class QuerySnippet(BaseModel):
+    id: str
+    score: float
+    text: str
+    doc_id: Optional[str] = None
+    title: Optional[str] = None
+    metadata: Optional[dict[str, Any]] = None
+
+
 class QueryResponse(BaseModel):
     context: str = ""
     hits: list[SearchHit] = Field(default_factory=list)
+    snippets: list[QuerySnippet] = Field(
+        default_factory=list,
+        description="用于 LLM 的短片段列表（text 可能截断，完整内容见 hits）",
+    )
+    rerank_requested: bool = False
+    rerank_applied: bool = False
+    rerank_message: str = ""

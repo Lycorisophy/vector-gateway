@@ -1,0 +1,15 @@
+# 需集群已安装 Prometheus Operator（kube-prometheus-stack 等）
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: vector-gateway
+  labels:
+    release: prometheus
+spec:
+  selector:
+    matchLabels:
+      vector-gateway-metrics: "true"
+  endpoints:
+    - port: metrics
+      path: /metrics
+      interval: 30s

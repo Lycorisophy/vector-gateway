@@ -6,6 +6,7 @@ import httpx
 from tenacity import retry, stop_after_attempt, wait_exponential
 
 from app.config import get_settings
+from app.observability.metrics import record_backend_error
 from app.utils.logger import get_logger
 
 logger = get_logger(__name__)
@@ -74,6 +75,10 @@ class Embedder:
     async def encode(self, texts: list[str]) -> list[list[float]]:
         if not texts:
             return []
-        if self._style == "openai":
-            return await self._encode_openai(texts)
-        return await self._encode_ollama(texts)
+        try:
+            if self._style == "openai":
+                return await self._encode_openai(texts)
+            return await self._encode_ollama(texts)
+        except Exception:
+            record_backend_error("embedding")
+            raise

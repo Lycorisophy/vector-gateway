@@ -2,11 +2,13 @@ import asyncio
 import uuid
 from typing import Any
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Request
 
 from app.api.endpoints.index import run_index
 from app.core.models import DocumentRequest, IndexResponse, JobStatus
+from app.utils.logger import get_logger
 
+logger = get_logger(__name__)
 router = APIRouter()
 
 _jobs: dict[str, dict[str, Any]] = {}
@@ -30,11 +32,13 @@ async def _run_index_job(job_id: str, req: DocumentRequest) -> None:
 
 
 @router.post("/index/async")
-async def index_async(req: DocumentRequest) -> dict[str, str]:
+async def index_async(request: Request, req: DocumentRequest) -> dict[str, str]:
     """异步索引：立即返回 job_id，通过 GET /v1/jobs/{job_id} 查询状态。"""
     job_id = str(uuid.uuid4())
     _jobs[job_id] = {"status": "pending", "result": None, "error": None}
     asyncio.create_task(_run_index_job(job_id, req))
+    rid = getattr(request.state, "request_id", "-")
+    logger.info("index_async queued job_id=%s rid=%s", job_id, rid)
     return {"job_id": job_id}
 
 

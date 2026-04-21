@@ -4,7 +4,13 @@ from typing import Any, Literal
 from fastapi import APIRouter, HTTPException
 
 from app.core.milvus_expr import build_structured_expr, combine_milvus_expr
-from app.core.models import HybridSearchRequest, SearchHit, SearchRequest, SearchResponse
+from app.core.models import (
+    HybridSearchRequest,
+    HybridSearchMode,
+    SearchHit,
+    SearchRequest,
+    SearchResponse,
+)
 from app.core.rrf import rrf_merge_by_id
 from app.deps import embedder, es_client, milvus_client
 
@@ -108,22 +114,44 @@ async def search_documents(req: SearchRequest) -> SearchResponse:
     return await execute_vector_search(req)
 
 
+def _hybrid_effective_mode(req: HybridSearchRequest) -> HybridSearchMode:
+    if req.mode is not None:
+        return req.mode
+    return "rrf" if req.use_rrf else "vector"
+
+
 @router.post("/search/hybrid", response_model=SearchResponse)
 async def search_hybrid(req: HybridSearchRequest) -> SearchResponse:
-    """Elasticsearch：dense_vector knn 与 BM25 multi_match 的 RRF 融合。"""
+    """Elasticsearch：knn / BM25 / 客户端 RRF / 单次 knn+query（mode）。"""
     if not req.query.strip():
         raise HTTPException(status_code=400, detail="Query cannot be empty")
     q = req.query.strip()
+    mode = _hybrid_effective_mode(req)
+
+    if mode == "bm25":
+        raw = await es_client.search_text_bm25(q, req.top_k, req.text_fields)
+        return SearchResponse(hits=[_raw_to_hit(h, "es") for h in raw])
+
     q_emb = (await embedder.encode([q]))[0]
+
+    if mode == "vector":
+        raw = await es_client.search(q_emb, req.top_k, req.knn_filters)
+        return SearchResponse(hits=[_raw_to_hit(h, "es") for h in raw])
+
+    if mode == "combined":
+        raw = await es_client.search_knn_with_text_query(
+            q_emb,
+            q,
+            req.top_k,
+            req.knn_filters,
+            req.text_fields,
+        )
+        return SearchResponse(hits=[_raw_to_hit(h, "es") for h in raw])
 
     knn_hits, bm25_hits = await asyncio.gather(
         es_client.search(q_emb, req.top_k, req.knn_filters),
         es_client.search_text_bm25(q, req.top_k, req.text_fields),
     )
-
-    if not req.use_rrf:
-        return SearchResponse(hits=[_raw_to_hit(h, "es") for h in knn_hits])
-
     merged = rrf_merge_by_id(
         knn_hits,
         bm25_hits,

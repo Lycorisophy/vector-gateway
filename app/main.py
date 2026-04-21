@@ -1,8 +1,7 @@
 import time
 import uuid
 from contextlib import asynccontextmanager
-import asyncio
-import httpx
+
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 from prometheus_client import CONTENT_TYPE_LATEST, Counter, Histogram, generate_latest
@@ -11,6 +10,8 @@ from starlette.responses import Response
 from app.api.routes import api_router
 from app.config import get_settings
 from app.deps import es_client, milvus_client
+from app.health_checks import run_dependency_checks
+from app.tenant_context import apply_tenant_tokens, reset_tenant_tokens, resolve_tenant_resources
 from app.utils.logger import get_logger, setup_logging
 
 logger = get_logger(__name__)
@@ -40,6 +41,40 @@ def _path_group(path: str) -> str:
     return path[:48] if len(path) > 48 else path
 
 
+def _api_key_authorized(request: Request, settings) -> bool:
+    raw = (settings.api_keys or "").strip()
+    if not raw:
+        return True
+    allowed = {x.strip() for x in raw.split(",") if x.strip()}
+    hdr = (settings.api_key_header or "X-API-Key").strip()
+    key = (request.headers.get(hdr) or "").strip()
+    if not key:
+        auth = request.headers.get("Authorization") or ""
+        if auth.lower().startswith("bearer "):
+            key = auth[7:].strip()
+    return key in allowed
+
+
+async def _observe_request(request: Request, call_next, rid: str):
+    start = time.perf_counter()
+    response = await call_next(request)
+    elapsed = time.perf_counter() - start
+    response.headers["X-Request-ID"] = rid
+    pg = _path_group(request.url.path)
+    st = str(response.status_code)
+    HTTP_REQUESTS.labels(request.method, pg, st).inc()
+    HTTP_LATENCY.labels(request.method, pg).observe(elapsed)
+    logger.info(
+        "%s %s -> %s %.3fs rid=%s",
+        request.method,
+        request.url.path,
+        response.status_code,
+        elapsed,
+        rid,
+    )
+    return response
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     setup_logging()
@@ -60,86 +95,41 @@ def create_app() -> FastAPI:
 
     @app.middleware("http")
     async def request_context_and_metrics(request: Request, call_next):
+        settings = get_settings()
+        path = request.url.path
         rid = request.headers.get("X-Request-ID") or str(uuid.uuid4())
         request.state.request_id = rid
-        start = time.perf_counter()
-        response = await call_next(request)
-        elapsed = time.perf_counter() - start
-        response.headers["X-Request-ID"] = rid
-        pg = _path_group(request.url.path)
-        st = str(response.status_code)
-        HTTP_REQUESTS.labels(request.method, pg, st).inc()
-        HTTP_LATENCY.labels(request.method, pg).observe(elapsed)
-        logger.info(
-            "%s %s -> %s %.3fs rid=%s",
-            request.method,
-            request.url.path,
-            response.status_code,
-            elapsed,
-            rid,
-        )
-        return response
+
+        if path.startswith("/v1"):
+            if not _api_key_authorized(request, settings):
+                return JSONResponse(
+                    status_code=401,
+                    content={"detail": "无效或缺失的 API Key"},
+                    headers={"X-Request-ID": rid},
+                )
+            tenant_hdr = (settings.tenant_id_header or "X-Tenant-ID").strip()
+            tid = (request.headers.get(tenant_hdr) or "").strip()
+            es_o, mv_o = resolve_tenant_resources(settings, tid)
+            tokens = apply_tenant_tokens(es_o, mv_o)
+            try:
+                response = await _observe_request(request, call_next, rid)
+            finally:
+                reset_tenant_tokens(tokens)
+            return response
+
+        return await _observe_request(request, call_next, rid)
 
     app.include_router(api_router, prefix="/v1")
 
     @app.get("/health/ready")
     async def health_ready() -> JSONResponse:
-        """依赖就绪探测（并发执行，任一失败则 HTTP 503）。"""
-        settings = get_settings()
-        checks: dict[str, str] = {}
-        ok_all = True
-
-        async def check_milvus():
-            try:
-                await milvus_client.ping()
-                return "milvus", "ok"
-            except Exception as e:
-                return "milvus", repr(e)
-
-        async def check_elasticsearch():
-            try:
-                await es_client.ping()
-                return "elasticsearch", "ok"
-            except Exception as e:
-                return "elasticsearch", repr(e)
-
-        async def check_embedding():
-            try:
-                base = settings.embedding_base_url.rstrip("/")
-                if settings.embedding_api_style == "openai":
-                    probe = f"{base}/models"
-                else:
-                    probe = f"{base}/api/tags"
-                async with httpx.AsyncClient(timeout=3.0) as client:
-                    r = await client.get(probe)
-                    r.raise_for_status()
-                return "embedding", f"ok(status={r.status_code})"
-            except Exception as e:
-                return "embedding", repr(e)
-
-        # 并发执行所有检查
-        results = await asyncio.gather(
-            check_milvus(),
-            check_elasticsearch(),
-            check_embedding(),
-            return_exceptions=True  # 即使某个任务抛异常，也继续等待其他任务完成
-        )
-
-        # 处理结果
-        for key, value in results:
-            checks[key] = value
-            if value != "ok" and not (key == "embedding" and value.startswith("ok")):  # embedding 特殊格式
-                # 简单判断：非 "ok" 且不是 embedding 成功格式则为失败
-                if key == "embedding":
-                    if not value.startswith("ok"):
-                        ok_all = False
-                else:
-                    ok_all = False
-
+        """依赖就绪探测（任一失败则 HTTP 503）。"""
+        ok_all, checks = await run_dependency_checks(get_settings())
         return JSONResponse(
             {"ready": ok_all, "checks": checks},
             status_code=200 if ok_all else 503,
         )
+
     @app.get("/metrics")
     async def metrics() -> Response:
         return Response(content=generate_latest(), media_type=CONTENT_TYPE_LATEST)
@@ -151,5 +141,15 @@ app = create_app()
 
 
 @app.get("/health")
-async def health() -> dict[str, str]:
-    return {"status": "ok"}
+async def health(request: Request) -> dict:
+    """存活探针；`?details=1` 时附带依赖检查结果摘要。"""
+    settings = get_settings()
+    q = (request.query_params.get("details") or "").lower()
+    if q not in ("1", "true", "yes"):
+        return {"status": "ok"}
+    ok_all, checks = await run_dependency_checks(settings)
+    return {
+        "status": "ok" if ok_all else "degraded",
+        "ready": ok_all,
+        "checks": checks,
+    }
